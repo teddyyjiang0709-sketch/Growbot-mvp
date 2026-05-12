@@ -1,11 +1,12 @@
 // 用户隔离的 store：
 // - 内部读取 cookie 的 `uid` 字段定位用户
-// - 后端双模式：生产环境（配了 KV_REST_API_URL）走 Vercel KV；否则走本地 fs，按 uid 分文件
+// - 后端双模式：生产环境（配了任一 KV / Upstash env）走远程 KV；否则走本地 fs，按 uid 分文件
+// - 同时兼容 `KV_REST_API_URL`（旧）和 `UPSTASH_REDIS_REST_URL`（Vercel Marketplace 新版默认）
 // - 所有方法都是 async；调用方在 server-side（API route / RSC）即可用
 import fs from "fs";
 import path from "path";
 import { cookies } from "next/headers";
-import { kv } from "@vercel/kv";
+import { createClient } from "@vercel/kv";
 
 // ============================================================
 // 公共类型（与原版一致，不要破坏导出）
@@ -123,7 +124,13 @@ function defaultStore(): StoreData {
 // 后端切换：有 KV env 走 KV，否则走 fs
 // ============================================================
 
-const USE_KV = !!process.env.KV_REST_API_URL;
+// 兼容两套命名：Vercel 旧 KV (KV_REST_API_*) 和 Marketplace 新 Upstash (UPSTASH_REDIS_REST_*)
+const KV_URL = process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL || "";
+const KV_TOKEN = process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN || "";
+const USE_KV = !!(KV_URL && KV_TOKEN);
+
+// 只有真正配了远程 KV 才创建 client，避免本地开发时报错
+const kv = USE_KV ? createClient({ url: KV_URL, token: KV_TOKEN }) : null;
 
 async function getUid(): Promise<string> {
   // Next.js 15 cookies() 返回 Promise
@@ -143,7 +150,7 @@ function ensureFsDir() {
 }
 
 async function readForUser(uid: string): Promise<StoreData> {
-  if (USE_KV) {
+  if (kv) {
     try {
       const data = await kv.get<StoreData>(KV_KEY(uid));
       return data ?? defaultStore();
@@ -163,7 +170,7 @@ async function readForUser(uid: string): Promise<StoreData> {
 }
 
 async function writeForUser(uid: string, data: StoreData): Promise<void> {
-  if (USE_KV) {
+  if (kv) {
     try {
       await kv.set(KV_KEY(uid), data);
     } catch (e) {
