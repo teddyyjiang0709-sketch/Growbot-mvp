@@ -1,0 +1,45 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --background: #f8fafc;
+  --foreground: #0f172a;
+}
+
+body {
+  background: var(--background);
+  color: var(--foreground);
+  font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+}
+
+.card {
+  @apply bg-white rounded-2xl shadow-sm border border-slate-100 p-6;
+}
+
+.btn-primary {
+  @apply bg-sky-600 hover:bg-sky-700 text-white font-medium px-4 py-2 rounded-xl transition-colors;
+}
+
+.btn-secondary {
+  @apply bg-slate-100 hover:bg-slate-200 text-slate-700 font-medium px-4 py-2 rounded-xl transition-colors;
+}
+
+.tag {
+  @apply text-xs px-2 py-0.5 rounded-full font-medium;
+}
+
+/* 涨跌色 + 加粗（A 股惯例：红涨绿跌） */
+.up   { @apply text-red-500 font-bold; }
+.down { @apply text-green-600 font-bold; }
+.flat { @apply text-slate-500; }
+
+/* Bullet 类型标识 */
+.bullet-fact      { @apply border-l-2 border-slate-300 bg-slate-50; }
+.bullet-inference { @apply border-l-2 border-amber-300 bg-amber-50/50; }
+.bullet-advice    { @apply border-l-2 border-sky-400 bg-sky-50/60; }
+
+/* 数据来源标记 */
+.source-badge { @apply text-[10px] px-1.5 py-0.5 rounded bg-slate-100 text-slate-500 font-mono; }
+.source-real  { @apply bg-sky-50 text-sky-600; }
+.source-mock  { @apply bg-amber-50 text-amber-600; }
