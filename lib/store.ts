@@ -124,9 +124,27 @@ function defaultStore(): StoreData {
 // 后端切换：有 KV env 走 KV，否则走 fs
 // ============================================================
 
-// 兼容两套命名：Vercel 旧 KV (KV_REST_API_*) 和 Marketplace 新 Upstash (UPSTASH_REDIS_REST_*)
-const KV_URL = process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL || "";
-const KV_TOKEN = process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN || "";
+// 兼容多套命名：
+//   - KV_REST_API_URL / KV_REST_API_TOKEN（Vercel 旧版 KV）
+//   - UPSTASH_REDIS_REST_URL / UPSTASH_REDIS_REST_TOKEN（Upstash 默认）
+//   - 用户在 Upstash Connect Project 时自定义了 Prefix（比如 "kv"），结果变量会变成
+//     kv_KV_REST_API_URL 这种带前缀的形式 → 这里自动扫描尾缀做兜底
+function pickEnv(...suffixes: string[]): string {
+  // 1) 精确匹配标准名
+  for (const name of suffixes) {
+    if (process.env[name]) return process.env[name]!;
+  }
+  // 2) 模糊匹配：env key 以任一 suffix 结尾（不分大小写），命中第一个
+  const allKeys = Object.keys(process.env);
+  for (const suf of suffixes) {
+    const found = allKeys.find((k) => k.toLowerCase().endsWith(("_" + suf).toLowerCase()));
+    if (found && process.env[found]) return process.env[found]!;
+  }
+  return "";
+}
+
+const KV_URL = pickEnv("KV_REST_API_URL", "UPSTASH_REDIS_REST_URL");
+const KV_TOKEN = pickEnv("KV_REST_API_TOKEN", "UPSTASH_REDIS_REST_TOKEN");
 const USE_KV = !!(KV_URL && KV_TOKEN);
 
 // 只有真正配了远程 KV 才创建 client，避免本地开发时报错
