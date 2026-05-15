@@ -1,6 +1,6 @@
 "use client";
-import { useEffect, useRef, useState } from "react";
-import { LineChart, Line, ResponsiveContainer, ReferenceArea, YAxis } from "recharts";
+import { useLayoutEffect, useRef, useState } from "react";
+import { LineChart, Line, ReferenceArea, YAxis } from "recharts";
 
 export interface SparkPoint { d: string; v: number }
 
@@ -76,25 +76,34 @@ function findMaxDrawdownRange(data: SparkPoint[]): [number, number] | null {
 }
 
 /**
- * ResizeObserver 测父容器实际宽度，避免 recharts ResponsiveContainer 在 React 19 + Turbopack
- * 首次挂载时偶发只测到部分宽度（表现为"半屏 sparkline"）。
- * 命中后用 <LineChart width={number}> 直接渲染，跳过 ResponsiveContainer。
+ * 测父容器实际宽度。recharts ResponsiveContainer 在条件渲染 + React 19 + Turbopack 下
+ * 偶发只测到半屏（表现：FundCard 个基净值曲线只占左半边）。所以这里自己手测，且：
+ *  - useLayoutEffect 而不是 useEffect：在浏览器绘制前就测，避免闪一帧 0 宽度
+ *  - rAF + 100ms + 300ms 多帧补测：覆盖父级 flex/动画/字体回流导致的延迟布局
+ *  - ResizeObserver 持续监听：用户切 1m/1y 后宽度变化也能跟上
  */
 function useContainerWidth(): { ref: React.RefObject<HTMLDivElement | null>; width: number } {
   const ref = useRef<HTMLDivElement | null>(null);
   const [width, setWidth] = useState(0);
-  useEffect(() => {
+  useLayoutEffect(() => {
     const el = ref.current;
     if (!el) return;
-    // 初始测量一次（cover SSR / 首屏）
     const measure = () => {
       const w = el.getBoundingClientRect().width;
-      if (w > 0) setWidth(Math.floor(w));
+      if (w > 0) setWidth((prev) => (Math.abs(prev - w) < 0.5 ? prev : Math.floor(w)));
     };
     measure();
-    const ro = new ResizeObserver(() => measure());
+    const rafId = requestAnimationFrame(measure);
+    const t1 = setTimeout(measure, 100);
+    const t2 = setTimeout(measure, 300);
+    const ro = new ResizeObserver(measure);
     ro.observe(el);
-    return () => ro.disconnect();
+    return () => {
+      cancelAnimationFrame(rafId);
+      clearTimeout(t1);
+      clearTimeout(t2);
+      ro.disconnect();
+    };
   }, []);
   return { ref, width };
 }
@@ -146,10 +155,12 @@ export default function Sparkline({
     ? data.map((p, i) => ({ d: p.d, v: i >= declining[0] && i <= declining[1] ? p.v : null }))
     : null;
 
-  // 渲染分支：拿到实测宽度后用 LineChart 直传 width（更可靠）；未测到前用 ResponsiveContainer 兜底
+  // 始终给 LineChart 显式 width/height（renderWidth 来自 useLayoutEffect 实测）。
+  // 不再用 ResponsiveContainer —— 它在条件渲染下会缓存错误宽度。
   const chart = (
     <LineChart data={data} margin={{ top: 4, right: 2, bottom: 2, left: 2 }}
-      {...(renderWidth > 0 ? { width: renderWidth, height } : {})}
+      width={renderWidth}
+      height={height}
     >
         <YAxis hide domain={["auto", "auto"]} />
 
@@ -218,19 +229,18 @@ export default function Sparkline({
     </LineChart>
   );
 
-  if (renderWidth > 0) {
+  // 百分比宽度：外层占满父容器，等 useLayoutEffect 测到 renderWidth 后再渲染 chart。
+  // 没测到前用一个等高的占位 div —— 避免 LineChart 用 width=0 画出半屏鬼影。
+  if (usePercent) {
     return (
-      <div ref={ref} style={{ width: usePercent ? "100%" : renderWidth, height }}>
-        {chart}
+      <div ref={ref} style={{ width: "100%", minWidth: 0, height }}>
+        {renderWidth > 0 ? chart : null}
       </div>
     );
   }
-  // 首次渲染（ResizeObserver 还没回报）→ ResponsiveContainer 兜底，下一帧后切到精确宽度
   return (
-    <div ref={ref} style={{ width: usePercent ? "100%" : width, height }}>
-      <ResponsiveContainer width="100%" height={height}>
-        {chart}
-      </ResponsiveContainer>
+    <div ref={ref} style={{ width: renderWidth || width, height }}>
+      {renderWidth > 0 ? chart : null}
     </div>
   );
 }
