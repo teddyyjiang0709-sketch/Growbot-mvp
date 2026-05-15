@@ -2,7 +2,6 @@
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "crons": [
     {
-      "_comment": "工作日北京时间 23:59 (= 15:59 UTC) 跑每日 EOD 刷新：板块快照 + 全用户基金净值 + 全用户 AI 简报",
       "path": "/api/cron/daily?run=1",
       "schedule": "59 15 * * 1-5"
     }
