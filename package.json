@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "scripts": {
-    "dev": "env NODE_OPTIONS='--no-experimental-webstorage' next dev",
+    "dev": "env -u ANTHROPIC_API_KEY -u ANTHROPIC_BASE_URL NODE_OPTIONS='--no-experimental-webstorage' next dev",
     "build": "next build",
     "start": "next start",
     "lint": "next lint"
