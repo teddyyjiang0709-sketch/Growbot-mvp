@@ -9,7 +9,8 @@
 
 import type { ExtendedSector } from "@/lib/providers/marketProvider";
 import type { ClassifiedIndustry, Temperature, ZoneTag } from "./industryClassifier";
-import { classifyIndustry, temperatureOfPePctile } from "./industryClassifier";
+import { classifyIndustry } from "./industryClassifier";
+import type { TushareSWL1Snapshot } from "@/lib/scrapers/tushare";
 
 // 东财细板块 → 申万一级行业 的关键词映射（不求全，命中即可 enrich）
 const SECTOR_TO_SW: Array<{ kw: string[]; swName: string }> = [
@@ -81,11 +82,24 @@ export function enrichSectors(
     const swName = matchSWIndustry(s.name);
     const ind = swName ? swMap.get(swName) : undefined;
 
+    /**
+     * PE / PB 兜底借用规则（多源策略）：
+     *   1. 东财概念板块 f9 (PE) 通常有值 → 优先用 s.peTtm
+     *   2. 东财概念板块 f23 (PB) 常常为 0 → 借匹配到的申万一级 PB (ind.pbAbs)
+     *   3. 都没有 → undefined（UI 显示 "—"）
+     * 这样保证 UI 不再大面积空白，同时保留"东财细板块自己的 PE" 而不是把申万 PE 强塞进来
+     * （申万 PE 是同一一级行业下所有公司均值，跟概念细板块的 PE 可能差很多）。
+     */
+    const effectivePeTtm = s.peTtm ?? ind?.peTtmAbs;
+    const effectivePb = (s.pb !== undefined && s.pb > 0) ? s.pb : ind?.pbAbs;
+
     if (ind && ind.pePctile !== undefined) {
       // 有真实分位 → 直接用 industryClassifier 的 6 类规则
       const advice = adviceFromZone(ind.zone, s, ind);
       return {
         ...s,
+        peTtm: effectivePeTtm,
+        pb: effectivePb,
         swIndustry: swName,
         pePctile: ind.pePctile,
         pbPctile: ind.pbPctile,
@@ -98,9 +112,11 @@ export function enrichSectors(
     }
 
     // 无分位：用绝对 PE-TTM + 涨跌幅做粗略判断
-    const { zone, temperature, advice } = ruleByAbsPE(s);
+    const { zone, temperature, advice } = ruleByAbsPE({ ...s, peTtm: effectivePeTtm });
     return {
       ...s,
+      peTtm: effectivePeTtm,
+      pb: effectivePb,
       swIndustry: swName,
       pePctile: undefined,
       pbPctile: undefined,
@@ -108,6 +124,72 @@ export function enrichSectors(
       temperature,
       advice,
       adviceSource: "估值规则" as const,
+    };
+  });
+}
+
+/**
+ * 方案 B 顶层：把 Tushare 申万一级快照直接构造成 EnrichedSector[]。
+ * 不走"东财细板块→申万借用"的弯路 —— 31 个申万一级行业全部字段同源同口径。
+ *
+ * 与 enrichSectors 的区别：
+ *   - 输入：TushareSWL1Snapshot[]（已含 PE/PB/分位/涨跌/trend）
+ *   - 直接用申万自己的分位走 6 类区域分类，不需要 swMap 匹配
+ *   - swIndustry = name（自己就是申万一级，无需借用）
+ */
+/**
+ * 把"东财细板块名 → 5日主力净流入"原始 map（约 300 条），按 `matchSWIndustry` 关键词
+ * 聚合到 SW 一级 → 净流入额。
+ *
+ * 为什么不直接用 enrichSectors 输出聚合：那只覆盖 top 60 个细板块，导致 31 个申万一级
+ * 里只有 ~7 个能聚合到资金流；用原始 300 条聚合后 SW31 覆盖率可达 25+/31。
+ */
+export function aggregateFlowToSW(rawFlowMap: Record<string, number>): Record<string, number> {
+  const out: Record<string, number> = {};
+  for (const [emName, v] of Object.entries(rawFlowMap)) {
+    if (!Number.isFinite(v)) continue;
+    const sw = matchSWIndustry(emName);
+    if (!sw) continue;
+    out[sw] = (out[sw] ?? 0) + v;
+  }
+  return out;
+}
+
+export function buildSWL1EnrichedSectors(
+  snapshots: TushareSWL1Snapshot[],
+  /** SW 一级名 → 5日主力净流入额（元）。可选；缺省时 SW31 卡片 "近5日资金" 列显示 "—"。 */
+  swFlowMap?: Record<string, number>,
+): EnrichedSector[] {
+  return snapshots.map((snap) => {
+    const ind: ClassifiedIndustry = classifyIndustry({
+      industryCode: snap.industryCode,
+      industryName: snap.industryName,
+      pePctile: snap.pePctile,
+      pbPctile: snap.pbPctile,
+    });
+    // 合成 ExtendedSector shape 喂给 adviceFromZone（它读 changePct/weekChangePct/netInflow5d）
+    const extSector: ExtendedSector = {
+      name: snap.industryName,
+      code: snap.industryCode,
+      changePct: snap.changePct,
+      weekChangePct: snap.weekChangePct,
+      monthChangePct: snap.monthChangePct,
+      peTtm: snap.peTtm,
+      pb: snap.pb,
+      trend: snap.trend,
+      trendKind: snap.changePct > 0.2 ? "up" : snap.changePct < -0.2 ? "down" : "flat",
+      netInflow5d: swFlowMap?.[snap.industryName],
+    };
+    return {
+      ...extSector,
+      swIndustry: snap.industryName,
+      pePctile: snap.pePctile,
+      pbPctile: snap.pbPctile,
+      divYieldPctile: undefined,
+      zone: ind.zone,
+      temperature: ind.temperature,
+      advice: adviceFromZone(ind.zone, extSector, ind),
+      adviceSource: "分位规则" as const,
     };
   });
 }
@@ -125,14 +207,45 @@ function adviceFromZone(zone: ZoneTag, s: ExtendedSector, ind: ClassifiedIndustr
     case "A_强者突破":
       return `🟡 估值偏贵但业绩仍在向上（强者突破）。可减仓 15-25% 兑现，保留底仓。`;
     case "D_强者错杀":
-      return `🟢 PE 分位 ${peP} 但业绩在改善（强者错杀）。${today > 1 ? "今日已启动反弹，可关注追入时机。" : "适合分批埋伏，等待估值修复。"}`;
+      return buildAmbushAdvice(s, peP, "强者错杀");
     case "F_待催化":
-      return `🔵 估值低位（PE 分位 ${peP}）但缺催化剂。可少量底仓持有，等待政策/事件触发。`;
+      return buildAmbushAdvice(s, peP, "待催化");
     case "E_价值陷阱":
       return `⚠️ 便宜但产业趋势不佳（价值陷阱）。即使股息率高，不建议长期重仓。`;
     default:
       return `估值中性区，按既有节奏持有。今日 ${today >= 0 ? "+" : ""}${today.toFixed(2)}%。`;
   }
+}
+
+/**
+ * "建议补充覆盖"场景的多信号建议构造。
+ * 综合：估值（PE 分位低）+ 资金面（近 5 日主力净流入>0）+ 趋势（周/月由跌转涨）。
+ * 满足越多条件，措辞越积极；只有 1 条命中时保持谨慎。
+ */
+function buildAmbushAdvice(s: ExtendedSector, peP: string, kind: "强者错杀" | "待催化"): string {
+  const week = s.weekChangePct ?? 0;
+  const month = s.monthChangePct ?? 0;
+  const today = s.changePct;
+  const inflowYi = s.netInflow5d !== undefined ? s.netInflow5d / 1e8 : undefined;
+
+  const signals: string[] = [];
+  // 估值
+  signals.push(`PE 分位 ${peP}（低估）`);
+  // 资金面
+  if (inflowYi !== undefined && inflowYi > 5) signals.push(`近 5 日主力净流入 +${inflowYi.toFixed(1)}亿（资金流入）`);
+  else if (inflowYi !== undefined && inflowYi < -5) signals.push(`近 5 日主力净流出 ${inflowYi.toFixed(1)}亿（资金谨慎）`);
+  // 趋势
+  if (today > 1 && week > 0) signals.push(`周内累计 +${week.toFixed(1)}%（上行启动）`);
+  else if (month < -3 && week > 0) signals.push(`月内回调 ${month.toFixed(1)}%、周内已反弹（拐点信号）`);
+
+  const head = kind === "强者错杀" ? "🟢 业绩在改善的低估板块" : "🔵 低位待催化板块";
+  // 多信号一致才给出积极建议
+  const positiveCount = signals.filter((x, i) => i === 0 || x.includes("流入") || x.includes("上行") || x.includes("反弹")).length;
+  if (positiveCount >= 2) {
+    return `${head}：${signals.join("；")}。可分批建仓、单次不超总市值 5%。`;
+  }
+  // 仅估值低、资金/趋势未配合：观望
+  return `${head}：${signals.join("；")}。建议先观察资金 / 周线拐点确认，再决定是否补仓。`;
 }
 
 /** 无历史分位时的兜底规则：用 PE-TTM 绝对值 + 涨跌幅 */
@@ -166,7 +279,7 @@ function ruleByAbsPE(s: ExtendedSector): { zone: ZoneTag; temperature: Temperatu
   if (pe > 25) {
     return {
       zone: "中性",
-      temperature: temperatureOfPePctile(0.55),
+      temperature: "中性",
       advice: `🟡 PE-TTM ${pe.toFixed(0)}× 中性偏暖。维持持仓，关注业绩兑现。`,
     };
   }
@@ -179,7 +292,7 @@ function ruleByAbsPE(s: ExtendedSector): { zone: ZoneTag; temperature: Temperatu
   }
   return {
     zone: "F_待催化",
-    temperature: "凉",
+    temperature: "冷",
     advice: `🔵 PE-TTM ${pe.toFixed(1)}× 低位。${today > 1.5 ? "今日已启动，关注持续性。" : "可分批埋伏。"}`,
   };
 }

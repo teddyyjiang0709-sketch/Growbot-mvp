@@ -1,13 +1,18 @@
 import { NextResponse } from "next/server";
-import { getMarketSnapshot, type ExtendedSector } from "@/lib/providers/marketProvider";
+import { getMarketSnapshot, fetchEastmoneySectorFlow, type ExtendedSector } from "@/lib/providers/marketProvider";
 import { getIndustryHeatMap, type IndustryHeatMap } from "@/lib/providers/industryProvider";
 import { getSentimentSignals, type SentimentSignals } from "@/lib/providers/sentimentProvider";
 import { evaluateTopSignals } from "@/lib/analysis/topSignals";
-import { enrichSectors } from "@/lib/analysis/sectorAdvice";
+import { enrichSectors, buildSWL1EnrichedSectors, aggregateFlowToSW } from "@/lib/analysis/sectorAdvice";
 import { summarizeMarketHeat } from "@/lib/analysis/industryClassifier";
+import { fetchTushareSWL1Snapshots, isTushareEnabled } from "@/lib/scrapers/tushare";
+import { getGlobal, isStale } from "@/lib/globalCache";
 
 export const dynamic = "force-dynamic";
 export const revalidate = 0;
+/** 板块数据每天 23:59 由 cron 预查询；读路径优先读缓存。
+ *  cache 超过这个时长才回退到现场抓取（避免长期 cron 失败时数据完全卡死） */
+const SNAPSHOT_MAX_AGE_MS = 36 * 3600 * 1000; // 36h（容忍周末/节假日跨日）
 
 /**
  * GET /api/sectors/enriched
@@ -19,15 +24,43 @@ export const revalidate = 0;
  * 上游任何一路失败都不会让整个端点 500；用 Promise.allSettled 各自降级，
  * 并在返回体里携带 warnings 让前端显示具体原因
  */
+interface CachedSnapshot {
+  fetchedAt: string;
+  sectors: ReturnType<typeof enrichSectors>;
+  sectorsSource: string;
+  swL1Sectors: ReturnType<typeof buildSWL1EnrichedSectors>;
+  swL1AsOf?: string;
+  heat: { source: string; asOf?: string; summary: ReturnType<typeof summarizeMarketHeat>; warnings: string[] };
+  topSignals: ReturnType<typeof evaluateTopSignals> & { warnings: string[] };
+  warnings: string[];
+}
+
 export async function GET() {
+  // 优先读 23:59 cron 预查询缓存（亚秒级）
+  const cached = await getGlobal<CachedSnapshot>("sectors:latest");
+  if (cached && !isStale(cached, SNAPSHOT_MAX_AGE_MS)) {
+    return NextResponse.json({
+      ...cached.payload,
+      cacheStoredAt: cached.storedAt,
+      cacheSource: "prefetched",
+    });
+  }
+
+  // 缓存缺失或过期 → 现场抓取（首次冷启 / cron 长期失败兜底）
   const warnings: string[] = [];
+  if (cached) warnings.push(`板块缓存已过期 ${Math.round((Date.now() - new Date(cached.storedAt).getTime()) / 3600000)}h，已现场刷新`);
 
   // getMarketSnapshot 自带 mock 兜底，确保 sectors 一定非空（与 /api/market 一致）
-  const [snapRes, heatRes, sentRes] = await Promise.allSettled([
+  // 方案 B：并行拉 Tushare 申万一级丰富快照（用于顶层"标准板块"卡）
+  const [snapRes, heatRes, sentRes, swL1Res, flowRes] = await Promise.allSettled([
     getMarketSnapshot(true),
     getIndustryHeatMap(),
     getSentimentSignals(),
+    isTushareEnabled() ? fetchTushareSWL1Snapshots() : Promise.resolve([]),
+    fetchEastmoneySectorFlow(),
   ]);
+  const rawFlow = flowRes.status === "fulfilled" ? flowRes.value : {};
+  const swFlowMap = aggregateFlowToSW(rawFlow);
 
   let emSectors: ExtendedSector[] = [];
   let sectorsSource: string = "unknown";
@@ -64,6 +97,20 @@ export async function GET() {
   }
 
   const enriched = enrichSectors(emSectors, heat.industries);
+
+  // 方案 B 顶层：申万一级 31 个，直接用 Tushare 数据构造 EnrichedSector[]
+  // 全字段同源同口径（不再走"东财→申万借用"的弯路）
+  let swL1Sectors: ReturnType<typeof buildSWL1EnrichedSectors> = [];
+  let swL1AsOf: string | undefined;
+  if (swL1Res.status === "fulfilled" && swL1Res.value.length > 0) {
+    swL1Sectors = buildSWL1EnrichedSectors(swL1Res.value, swFlowMap);
+    swL1AsOf = swL1Res.value[0]?.asOf;
+  } else if (swL1Res.status === "rejected") {
+    warnings.push(`tushare 申万一级拉取失败：${(swL1Res.reason as Error).message}`);
+  } else if (!isTushareEnabled()) {
+    warnings.push("Tushare 未配 token，方案 B 顶层不可用");
+  }
+
   const top = evaluateTopSignals({
     hs300PePctile: sent.hs300PePctile,
     chinextPbPctile: sent.chinextPbPctile,
@@ -77,8 +124,12 @@ export async function GET() {
 
   return NextResponse.json({
     fetchedAt: new Date().toISOString(),
+    /** 东财细板块 enriched（496 个细分行业 + 概念） */
     sectors: enriched,
     sectorsSource,
+    /** 顶层：申万一级 31 个标准行业（Tushare 主源）—— 全字段同源同口径 */
+    swL1Sectors,
+    swL1AsOf,
     heat: {
       source: heat.source,
       asOf: heat.asOf,
@@ -92,5 +143,6 @@ export async function GET() {
       warnings: sent.warnings ?? [],
     },
     warnings,
+    cacheSource: "live",
   });
 }

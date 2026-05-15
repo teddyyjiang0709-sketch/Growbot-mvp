@@ -2,7 +2,7 @@
 // 输入是估值分位（0..1），可选基本面/资金面，输出温度+三分类标签
 // 与 Excel "家猫养鸡场-估值视角" 中的判定保持一致
 
-export type Temperature = "极热" | "过热" | "温" | "中性" | "凉" | "极冷";
+export type Temperature = "极热" | "过热" | "中性" | "冷";
 export type ZoneTag =
   | "A_强者突破"
   | "B_普通过热"
@@ -18,6 +18,9 @@ export interface IndustrySignal {
   pePctile?: number;            // 0..1
   pbPctile?: number;
   divYieldPctile?: number;
+  // 绝对估值（来自 legulegu 申万一级，用于借给细板块）
+  peTtmAbs?: number;
+  pbAbs?: number;
   // 选填，若数据可得，分类会更准
   ret1m?: number;               // %
   ret3m?: number;
@@ -32,15 +35,13 @@ export interface ClassifiedIndustry extends IndustrySignal {
   reason: string;
 }
 
-/** 估值温度（与 Excel 同口径） */
+/** 估值温度（简化为 4 级：极热 / 过热 / 中性 / 冷） */
 export function temperatureOfPePctile(p?: number): Temperature {
   if (p === undefined) return "中性";
-  if (p >= 0.95) return "极热";
-  if (p >= 0.80) return "过热";
-  if (p >= 0.60) return "温";
-  if (p >= 0.40) return "中性";
-  if (p >= 0.20) return "凉";
-  return "极冷";
+  if (p >= 0.90) return "极热";
+  if (p >= 0.75) return "过热";
+  if (p >= 0.25) return "中性";
+  return "冷";
 }
 
 /**
@@ -109,7 +110,7 @@ export function summarizeMarketHeat(rows: ClassifiedIndustry[]): {
   byZone: Record<ZoneTag, number>;
 } {
   const byTemperature: Record<Temperature, number> = {
-    "极热": 0, "过热": 0, "温": 0, "中性": 0, "凉": 0, "极冷": 0,
+    "极热": 0, "过热": 0, "中性": 0, "冷": 0,
   };
   const byZone: Record<ZoneTag, number> = {
     "A_强者突破": 0, "B_普通过热": 0, "C_危险泡沫": 0,

@@ -4,12 +4,13 @@
 // 输出：分类后的行业列表 + 市场温度统计
 
 import { fetchSWIndustryOverview, type SWIndustryRow } from "@/lib/scrapers/legulegu";
+import { fetchTushareSWIndustryOverview, isTushareEnabled } from "@/lib/scrapers/tushare";
 import { fetchEastmoneySectors } from "./marketProvider";
 import { classifyMany, summarizeMarketHeat, type ClassifiedIndustry, type IndustrySignal } from "@/lib/analysis/industryClassifier";
 
 export interface IndustryHeatMap {
   fetchedAt: string;
-  source: "legulegu" | "eastmoney" | "mixed" | "mock";
+  source: "tushare" | "legulegu" | "eastmoney" | "mixed" | "mock";
   asOf?: string;
   industries: ClassifiedIndustry[];
   summary: ReturnType<typeof summarizeMarketHeat>;
@@ -27,6 +28,9 @@ function fromLegulegu(rows: SWIndustryRow[]): IndustrySignal[] {
     pePctile: r.pePctile,
     pbPctile: r.pbPctile,
     divYieldPctile: r.divYieldPctile,
+    // 透传绝对值：当东财概念板块 f9/f23 缺失时，下游可借用申万一级 PE/PB
+    peTtmAbs: Number.isFinite(r.peTtm) && r.peTtm > 0 ? r.peTtm : undefined,
+    pbAbs: Number.isFinite(r.pb) && r.pb > 0 ? r.pb : undefined,
   }));
 }
 
@@ -64,23 +68,47 @@ export async function getIndustryHeatMap(): Promise<IndustryHeatMap> {
   const fetchedAt = new Date().toISOString();
   const warnings: string[] = [];
 
-  // 1. 主源：legulegu
+  /**
+   * 三级源策略（按可信度由高到低）：
+   *   1. Tushare sw_daily（主源）：31 个申万一级行业，9 年日线自算分位，最权威
+   *   2. legulegu 申万一级（备源 1）：HTML/JSON 抓取，9 年分位但易 504
+   *   3. East Money 同日截面 ranking（备源 2）：仅作 ranking 近似，不是真实历史分位
+   */
   let rows: IndustrySignal[] = [];
   let source: IndustryHeatMap["source"] = "mock";
   let asOf: string | undefined;
 
-  try {
-    const lg = await fetchSWIndustryOverview();
-    if (lg.length > 0) {
-      rows = fromLegulegu(lg);
-      source = "legulegu";
-      asOf = lg[0]?.asOf;
+  // 1. 主源：Tushare（已配 TUSHARE_TOKEN 时启用）
+  if (isTushareEnabled()) {
+    try {
+      const ts = await fetchTushareSWIndustryOverview();
+      if (ts.length > 0) {
+        rows = fromLegulegu(ts); // SWIndustryRow 格式相同，复用 mapping 函数
+        source = "tushare";
+        asOf = ts[0]?.asOf;
+      } else {
+        warnings.push("tushare 主源返回空（可能限流或全部失败）");
+      }
+    } catch (e) {
+      warnings.push(`tushare 主源失败：${(e as Error).message}`);
     }
-  } catch (e) {
-    warnings.push(`legulegu 主源失败：${(e as Error).message}`);
   }
 
-  // 2. 备源：East Money（无真实历史分位）
+  // 2. 备源 1：legulegu
+  if (rows.length === 0) {
+    try {
+      const lg = await fetchSWIndustryOverview();
+      if (lg.length > 0) {
+        rows = fromLegulegu(lg);
+        source = "legulegu";
+        asOf = lg[0]?.asOf;
+      }
+    } catch (e) {
+      warnings.push(`legulegu 备源失败：${(e as Error).message}`);
+    }
+  }
+
+  // 3. 备源 2：East Money（无真实历史分位，仅 ranking 近似）
   if (rows.length === 0) {
     const fb = await fromEastmoneyFallback();
     rows = fb.rows;
