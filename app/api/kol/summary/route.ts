@@ -97,7 +97,7 @@ ${opinionsStr}
 3) 每条 bullet 必须有依据（来自哪个 KOL/机构）
 4) 不要 markdown 代码块`;
 
-  const llm = await llmCall(prompt, { tier: "standard", maxTokens: 1000 });
+  const llm = await llmCall(prompt, { tier: "standard", maxTokens: 1000, tag: "kol-summary" });
   if (llm.text && !llm.error) {
     const parsed = parseJsonLoose<{ fundRisk?: SummaryResult["fundRisk"]; stockRisk?: SummaryResult["stockRisk"] }>(llm.text);
     if (parsed?.fundRisk && parsed.stockRisk) {
