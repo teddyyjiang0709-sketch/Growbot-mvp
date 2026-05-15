@@ -27,8 +27,8 @@ import { lastCompletedTradingDay } from "@/lib/tradingCalendar";
 
 export const dynamic = "force-dynamic";
 export const revalidate = 0;
-/** Vercel 函数最长执行时间：30 用户 × 15s LLM ≈ 7.5 分钟，留 buffer */
-export const maxDuration = 600;
+// Hobby 计划上限 300s；Pro 可以提到 900s。若用户数 >20 可能不够，需升级或分批。
+export const maxDuration = 300;
 
 const REPORT_KEY = "cron:daily:lastReport";
 
