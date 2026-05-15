@@ -16,6 +16,7 @@ import {
   TopCompaniesCard,
 } from "@/app/dashboard/page";
 import type { EnrichedSector } from "@/lib/analysis/sectorAdvice";
+import { readCache, writeCache } from "@/lib/clientCache";
 
 const DEMO_FUNDS = [
   { code: "110022", name: "易方达消费行业" },
@@ -476,11 +477,17 @@ interface EnrichedSnapshot {
 }
 
 export default function Portfolio() {
-  const [positions, setPositions] = useState<FundPosition[]>([]);
-  const [diagnosis, setDiagnosis] = useState<PortfolioDiagnosis | null>(null);
-  const [brief, setBrief] = useState<DailyBrief | null>(null);
-  const [enriched, setEnriched] = useState<EnrichedSnapshot | null>(null);
-  const [lookthrough, setLookthrough] = useState<PortfolioLookthrough | null>(null);
+  // useState lazy init 从模块级缓存（+localStorage 兜底）同步读历史数据，
+  // 路由切换回 portfolio 时第一次渲染就有内容，根本不出现空白闪烁。
+  // 与 dashboard 共用同一份 cache key（"positions"/"brief"/"lookthrough"），切换页面也共享。
+  const cachedPositions = readCache<FundPosition[]>("positions");
+  const [positions, setPositions] = useState<FundPosition[]>(() => cachedPositions ?? []);
+  // 区分"还没加载完，positions 暂时是空数组" 和 "确认用户无持仓" —— 避免首次进入闪一下"添加第一支基金"
+  const [hasLoadedPositions, setHasLoadedPositions] = useState<boolean>(() => cachedPositions !== null);
+  const [diagnosis, setDiagnosis] = useState<PortfolioDiagnosis | null>(() => readCache<PortfolioDiagnosis>("diagnosis"));
+  const [brief, setBrief] = useState<DailyBrief | null>(() => readCache<DailyBrief>("brief"));
+  const [enriched, setEnriched] = useState<EnrichedSnapshot | null>(() => readCache<EnrichedSnapshot>("enriched"));
+  const [lookthrough, setLookthrough] = useState<PortfolioLookthrough | null>(() => readCache<PortfolioLookthrough>("lookthrough"));
   const [lookthroughLoading, setLookthroughLoading] = useState(false);
   const [showAdd, setShowAdd] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
@@ -488,27 +495,54 @@ export default function Portfolio() {
   // 默认 tab 为"资产组合"（迁移自 dashboard 持仓诊断），最常用入口
   const [activeTab, setActiveTab] = useState<PortfolioTab>("composition");
 
-  const load = useCallback(async () => {
-    const [pos, diag, b, en] = await Promise.all([
-      fetch("/api/positions").then((r) => r.json()),
-      fetch("/api/diagnosis").then((r) => r.json()).catch(() => null),
-      // POST：净值披露推进后重算简报；数据没变则命中复用、不跑 LLM
-      fetch("/api/brief", { method: "POST" }).then((r) => r.json()).catch(() => null),
-      fetch("/api/sectors/enriched").then((r) => r.json()).catch(() => null),
-    ]);
-    setPositions(pos);
-    setDiagnosis(diag);
-    if (b && b.date) setBrief(b);
-    if (en) setEnriched(en);
+  // 各 fetch 独立触发独立 setState —— 慢的 API 不会拖累快的，每次成功后写回 localStorage。
+  const load = useCallback(() => {
+    fetch("/api/positions").then((r) => r.json()).then((j) => {
+      setHasLoadedPositions(true);
+      // API 异常返回非数组时不要拿 [] 覆盖缓存 —— 否则会闪一下"添加第一只基金"
+      if (!Array.isArray(j)) return;
+      setPositions(j);
+      writeCache("positions", j);
+    }).catch(() => setHasLoadedPositions(true));
+
+    fetch("/api/diagnosis").then((r) => r.json()).then((j: PortfolioDiagnosis | null) => {
+      if (j) {
+        setDiagnosis(j);
+        writeCache("diagnosis", j);
+      }
+    }).catch(() => undefined);
+
+    // 简报：GET 读 KV 缓存；首次用户无简报时兜底 POST。dashboard 顶部"刷新"才强制 POST。
+    fetch("/api/brief").then((r) => r.json()).then(async (b: DailyBrief | null) => {
+      if (b?.sections && b.date) {
+        setBrief(b);
+        writeCache("brief", b);
+        return;
+      }
+      const fresh: DailyBrief | null = await fetch("/api/brief", { method: "POST" })
+        .then((r) => r.json()).catch(() => null);
+      if (fresh?.sections) {
+        setBrief(fresh);
+        writeCache("brief", fresh);
+      }
+    }).catch(() => undefined);
+
+    fetch("/api/sectors/enriched").then((r) => r.json()).then((j: EnrichedSnapshot | null) => {
+      if (j) {
+        setEnriched(j);
+        writeCache("enriched", j);
+      }
+    }).catch(() => undefined);
   }, []);
 
-  // 穿透分析：单独触发（接口耗时较长，不阻塞首屏）
+  // 穿透分析：单独触发（接口耗时较长，不阻塞首屏）。有缓存就不显示 loading。
   const loadLookthrough = useCallback(async () => {
-    setLookthroughLoading(true);
+    if (!readCache<PortfolioLookthrough>("lookthrough")) setLookthroughLoading(true);
     try {
       const r = await fetch("/api/lookthrough");
-      const j = await r.json();
+      const j: PortfolioLookthrough = await r.json();
       setLookthrough(j);
+      writeCache("lookthrough", j);
     } catch { /* swallow */ }
     finally { setLookthroughLoading(false); }
   }, []);
@@ -616,7 +650,13 @@ export default function Portfolio() {
 
         {/* ===== Tab 卡片：资产组合建议 / 个基诊断 ===== */}
         <div className={`max-w-3xl mx-auto px-4 md:px-6 ${positions.length > 0 ? "-mt-6 relative z-10" : "mt-4"}`}>
-          {positions.length === 0 ? (
+          {positions.length === 0 && !hasLoadedPositions ? (
+            // 加载未完成、缓存也没有：显示骨架，避免误导用户以为"没有持仓"
+            <div className="card text-center py-12 mt-4">
+              <Loader2 size={32} className="text-slate-300 mx-auto mb-3 animate-spin" />
+              <p className="text-slate-400 text-sm">加载持仓中…</p>
+            </div>
+          ) : positions.length === 0 ? (
             <div className="card text-center py-12 mt-4">
               <TrendingUp size={40} className="text-slate-200 mx-auto mb-3" />
               <p className="text-slate-400 mb-2">还没有持仓</p>
@@ -656,7 +696,11 @@ export default function Portfolio() {
               {activeTab === "composition" && (
                 <div className="p-4 md:p-5 space-y-3 bg-sky-50/40">
                   {brief?.sections?.portfolio && (
-                    <HeadlineBlock emoji="🎯" sec={brief.sections.portfolio} />
+                    // 老缓存里可能还有第三条「模拟备选」bullet —— prompt 已删除，这里前端再兜底过滤一次
+                    <HeadlineBlock emoji="🎯" sec={{
+                      ...brief.sections.portfolio,
+                      bullets: brief.sections.portfolio.bullets.filter((b) => !b.text.startsWith("模拟备选")),
+                    }} />
                   )}
                   {diagnosis ? (
                     <>

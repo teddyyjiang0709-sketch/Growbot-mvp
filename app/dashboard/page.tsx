@@ -10,6 +10,7 @@ import type { PortfolioLookthrough, LookthroughItem } from "@/lib/agent/lookthro
 import { classifySectorPool } from "@/lib/analysis/sectorPool";
 import Sparkline from "@/components/Sparkline";
 import { inferDirection } from "@/lib/textColor";
+import { readCache, writeCache } from "@/lib/clientCache";
 
 /** 每日不同的祝福语：按"年-月-日"取模选词，保证同一天稳定，跨天自动变化 */
 const DAILY_BLESSINGS = [
@@ -887,55 +888,87 @@ interface EnrichedResp {
 type BriefTab = "market" | "sector";
 
 export default function Dashboard() {
-  const [profile, setProfile] = useState<UserProfile | null>(null);
-  const [positions, setPositions] = useState<FundPosition[]>([]);
-  const [market, setMarket] = useState<MarketSnapshot | null>(null);
-  const [enriched, setEnriched] = useState<EnrichedResp | null>(null);
+  // useState 用 lazy initializer 同步从 localStorage 读历史数据 —— 路由切回 dashboard 时
+  // 第一次渲染就有内容，不再出现空白闪烁。fetch 回来后静默替换。
+  const [profile, setProfile] = useState<UserProfile | null>(() => readCache<UserProfile>("profile"));
+  const [positions, setPositions] = useState<FundPosition[]>(() => readCache<FundPosition[]>("positions") ?? []);
+  const [market, setMarket] = useState<MarketSnapshot | null>(() => readCache<MarketSnapshot>("market"));
+  const [enriched, setEnriched] = useState<EnrichedResp | null>(() => readCache<EnrichedResp>("enriched"));
   const [enrichedLoading, setEnrichedLoading] = useState(false);
-  const [diagnosis, setDiagnosis] = useState<PortfolioDiagnosis | null>(null);
-  const [lookthrough, setLookthrough] = useState<PortfolioLookthrough | null>(null);
+  const [diagnosis, setDiagnosis] = useState<PortfolioDiagnosis | null>(() => readCache<PortfolioDiagnosis>("diagnosis"));
+  const [lookthrough, setLookthrough] = useState<PortfolioLookthrough | null>(() => readCache<PortfolioLookthrough>("lookthrough"));
   const [lookthroughLoading, setLookthroughLoading] = useState(false);
-  const [brief, setBrief] = useState<DailyBrief | null>(null);
+  const [brief, setBrief] = useState<DailyBrief | null>(() => readCache<DailyBrief>("brief"));
   const [generatingBrief, setGeneratingBrief] = useState(false);
   const [activeTab, setActiveTab] = useState<BriefTab>("market");
   const [selectedSectorCode, setSelectedSectorCode] = useState<string | null>(null);
   const [sectorSubTab, setSectorSubTab] = useState<"related" | "warning" | "ambush" | "themesHot">("related");
 
-  const load = useCallback(async () => {
+  // 各 fetch 独立触发并独立 setState —— 慢的 API（market/brief）不会拖累快的（profile/positions）。
+  // 每次成功后写回 localStorage，下次进页面 lazy init 就能秒开。
+  const load = useCallback(() => {
     const opts: RequestInit = { cache: "no-store" };
-    const [p, pos, m, b, d] = await Promise.all([
-      fetch("/api/profile", opts).then((r) => r.json()),
-      fetch("/api/positions", opts).then((r) => r.json()),
-      fetch("/api/market", opts).then((r) => r.json()),
-      // POST（不是 GET）：让"刷新"在持仓净值披露推进后能重算简报；
-      // 数据没变时 buildBriefForUid 会命中复用、不跑 LLM
-      fetch("/api/brief", { method: "POST" }).then((r) => r.json()).catch(() => null),
-      fetch("/api/diagnosis", opts).then((r) => r.json()).catch(() => null),
-    ]);
-    setProfile(p);
-    setPositions(Array.isArray(pos) ? pos : []);
-    setMarket(m);
-    setBrief(b);
-    setDiagnosis(d);
+
+    fetch("/api/profile", opts).then((r) => r.json()).then((j: UserProfile) => {
+      setProfile(j);
+      writeCache("profile", j);
+    }).catch(() => undefined);
+
+    fetch("/api/positions", opts).then((r) => r.json()).then((j) => {
+      const arr: FundPosition[] = Array.isArray(j) ? j : [];
+      setPositions(arr);
+      writeCache("positions", arr);
+    }).catch(() => undefined);
+
+    fetch("/api/market", opts).then((r) => r.json()).then((j: MarketSnapshot) => {
+      setMarket(j);
+      writeCache("market", j);
+    }).catch(() => undefined);
+
+    // 简报：GET 读 KV 缓存（毫秒级）；首次用户无简报时兜底 POST 现场生成。
+    // 顶部"刷新"按钮走 generateBrief() 强制 POST 重生成。
+    fetch("/api/brief").then((r) => r.json()).then(async (b: DailyBrief | null) => {
+      if (b?.sections) {
+        setBrief(b);
+        writeCache("brief", b);
+        return;
+      }
+      const fresh: DailyBrief | null = await fetch("/api/brief", { method: "POST" })
+        .then((r) => r.json()).catch(() => null);
+      if (fresh?.sections) {
+        setBrief(fresh);
+        writeCache("brief", fresh);
+      }
+    }).catch(() => undefined);
+
+    fetch("/api/diagnosis", opts).then((r) => r.json()).then((j: PortfolioDiagnosis | null) => {
+      if (j) {
+        setDiagnosis(j);
+        writeCache("diagnosis", j);
+      }
+    }).catch(() => undefined);
   }, []);
 
   const loadEnriched = useCallback(async () => {
-    setEnrichedLoading(true);
+    // 有缓存时不显示 loading，避免覆盖已展示的旧数据
+    if (!readCache<EnrichedResp>("enriched")) setEnrichedLoading(true);
     try {
       const r = await fetch("/api/sectors/enriched", { cache: "no-store" });
       const j: EnrichedResp = await r.json();
       setEnriched(j);
+      writeCache("enriched", j);
     } finally {
       setEnrichedLoading(false);
     }
   }, []);
 
   const loadLookthrough = useCallback(async () => {
-    setLookthroughLoading(true);
+    if (!readCache<PortfolioLookthrough>("lookthrough")) setLookthroughLoading(true);
     try {
       const r = await fetch("/api/lookthrough", { cache: "no-store" });
-      const j = await r.json();
+      const j: PortfolioLookthrough = await r.json();
       setLookthrough(j);
+      writeCache("lookthrough", j);
     } catch { /* swallow */ }
     finally { setLookthroughLoading(false); }
   }, []);
@@ -965,8 +998,11 @@ export default function Dashboard() {
     setGeneratingBrief(true);
     try {
       const r = await fetch("/api/brief", { method: "POST" });
-      const b = await r.json();
-      if (b?.sections) setBrief(b);
+      const b: DailyBrief | null = await r.json();
+      if (b?.sections) {
+        setBrief(b);
+        writeCache("brief", b);
+      }
     } finally {
       setGeneratingBrief(false);
     }

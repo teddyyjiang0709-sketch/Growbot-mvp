@@ -259,11 +259,10 @@ ${kolSummary}
   },
   "portfolio": {
     "title": "持仓诊断",
-    "summary": "您的组合在 ${portfolioAsOf} 收盘 [涨/跌] X.X%，主要来自[板块或基金]，贡献 [N]% 的[涨/跌]幅。30-50 字。**必须**含'${portfolioAsOf} 收盘'字样，**禁止**使用'今日'。",
+    "summary": "您的组合在 ${portfolioAsOf} 收盘 [涨/跌] X.X%，主要来自[板块或基金]。20-35 字。**必须**含'${portfolioAsOf} 收盘'字样，**禁止**'今日'。",
     "bullets": [
-      {"type":"fact","text":"涨跌拆解：${portfolioAsOf} 收盘哪只基金/哪个板块拖累或贡献最多，含具体百分比 / 金额。以「涨跌拆解：」开头。50-90 字。"},
-      {"type":"inference","text":"调整判断：是否仍在您的风险范围内、距您的目标配置偏离多少、要不要赎回或加仓。结合 ${riskLabel} + ${tradingFreq}。以「调整判断：」开头。60-110 字。"},
-      {"type":"inference","text":"模拟备选：如赎回后风险/收益预估，或集中度过高时的分散方向（具体板块）。可选。以「模拟备选：」开头。50-90 字。"}
+      {"type":"fact","text":"涨跌拆解：${portfolioAsOf} 收盘哪只基金/板块贡献或拖累最多，含百分比/金额。以「涨跌拆解：」开头。30-55 字。"},
+      {"type":"inference","text":"调整判断：是否在您的风险范围内、距目标配置偏离多少、要不要赎回或加仓。结合 ${riskLabel} + ${tradingFreq}。以「调整判断：」开头。40-70 字。"}
     ]
   }${isWeekEnd ? `,
   "sectorWeekly": {
