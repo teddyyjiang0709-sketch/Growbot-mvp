@@ -23,6 +23,19 @@ const EM_HEADERS = { Referer: "https://fund.eastmoney.com/", "User-Agent": "Mozi
 
 interface EmFundResp { fS_code?: string; fS_name?: string; gsz?: string; dwjz?: string; gszzl?: string; jzrq?: string }
 
+/**
+ * 拉单只基金的 T-1 真实净值。
+ *
+ * ⚠ 修复历史 bug：旧实现 `nav = j.gsz || j.dwjz` 取的是 **盘中估值 gsz**
+ *   （东财根据持仓股票实时算的估算值，偏差通常 1-2%，盘后才能跟 dwjz 对齐）。
+ *   这导致：
+ *     - 用户的"持仓收益"在交易时间内不稳定，每分钟变化
+ *     - 估值偏差可能让用户误判加减仓
+ *
+ * 新口径：始终使用 **dwjz（上一交易日真实公布净值）** 作为 nav。
+ *   `previousNav` 没法从 fundgz 拿（接口不返回 T-2），用 pingzhongdata 补取。
+ *   `changePct` 同步改为 (dwjz - prevDwjz) / prevDwjz × 100，即 T-1 真实涨跌。
+ */
 async function fetchEastmoneyFund(code: string): Promise<FundQuote | null> {
   try {
     const url = `https://fundgz.1234567.com.cn/js/${code}.js?rt=${Date.now()}`;
@@ -33,19 +46,44 @@ async function fetchEastmoneyFund(code: string): Promise<FundQuote | null> {
     if (!m) return null;
     const j = JSON.parse(m[1]) as EmFundResp;
     if (!j.dwjz) return null;
-    const nav = parseFloat(j.gsz || j.dwjz);
-    const prev = parseFloat(j.dwjz);
+    const navTminus1 = parseFloat(j.dwjz);
     let name = j.fS_name;
     if (!name) {
       // 没拿到名字时再问一次基金搜索接口
       name = await searchFundName(code);
     }
+
+    // T-2 净值 + 真实日涨跌：从 pingzhongdata 拿。
+    //
+    // ⚠ 关键坑：pingzhongdata `x` 是 ms 时间戳，按 UTC 解析会得到比中国日期早 1 天的字符串。
+    //   例如某点 x 对应中国时区 5/13 close，但 `new Date(x).toISOString().slice(0,10)` = "2026-05-12"。
+    //   这意味着不能直接按字符串比对 hist.d < jzrq —— 它会永远成立，把 T-1 当 T-2 用。
+    //
+    // 正确判断：
+    //   - 如果 pingzhongdata 末点 v 严格等于 fundgz.dwjz → 同一交易日（T-1）→ 用倒数第二点作 T-2
+    //   - 否则 → pingzhongdata 末点就是 T-2（fundgz 比序列多一天）
+    let previousNav = navTminus1;
+    let changePct = 0;
+    try {
+      const hist = await fetchFundHistoryEastmoney(code, "1m");
+      if (hist.length >= 2) {
+        const last = hist[hist.length - 1];
+        const second = hist[hist.length - 2];
+        const sameDay = last.v > 0 && Math.abs(last.v - navTminus1) < 1e-6;
+        const pickT2 = sameDay ? second : last;
+        if (pickT2.v > 0) {
+          previousNav = pickT2.v;
+          changePct = +(((navTminus1 - pickT2.v) / pickT2.v) * 100).toFixed(4);
+        }
+      }
+    } catch { /* 降级到 0 涨跌 */ }
+
     return {
       code: j.fS_code || code,
       name: name || `基金${code}`,
-      nav,
-      previousNav: prev,
-      changePct: parseFloat(j.gszzl || "0"),
+      nav: navTminus1,
+      previousNav,
+      changePct,
       date: j.jzrq || new Date().toISOString().split("T")[0],
       source: "eastmoney",
     };
@@ -221,9 +259,43 @@ function mockFund(code: string): FundQuote {
   return { code, name: info.name, nav, previousNav: info.baseNav, changePct, date: new Date().toISOString().split("T")[0], category: info.category, source: "mock" };
 }
 
+/**
+ * QDII / 部分 ETF 联接基金 fundgz 接口返回空（jsonpgz()），无 dwjz/gsz 字段。
+ * 直接从 pingzhongdata Data_netWorthTrend 序列拿 T-1 和 T-2 重构 quote。
+ * 兜底逻辑：序列最后一个点 = T-1 真实净值，倒数第二个 = T-2。
+ */
+async function fetchFundQuoteFromPingZhong(code: string): Promise<FundQuote | null> {
+  try {
+    const hist = await fetchFundHistoryEastmoney(code, "1m");
+    if (hist.length < 1) return null;
+    const last = hist[hist.length - 1];
+    const prev = hist.length >= 2 ? hist[hist.length - 2] : null;
+    const nav = last.v;
+    const previousNav = prev?.v ?? last.v;
+    const changePct = prev && prev.v > 0 ? +(((nav - prev.v) / prev.v) * 100).toFixed(4) : 0;
+    const name = await getFundNameByCode(code).catch(() => undefined);
+    return {
+      code,
+      name: name || `基金${code}`,
+      nav,
+      previousNav,
+      changePct,
+      date: last.d,
+      source: "eastmoney",
+    };
+  } catch (e) {
+    console.warn("[fundProvider/pingzhong]", (e as Error).message);
+    return null;
+  }
+}
+
 export async function getFundQuote(code: string): Promise<FundQuote> {
+  // 主源：fundgz（含 dwjz T-1 + 基金名）
   const real = await fetchEastmoneyFund(code);
   if (real) return real;
+  // 兜底：pingzhongdata（覆盖 QDII / 部分 ETF 联接等 fundgz 不返回数据的基金）
+  const fromHist = await fetchFundQuoteFromPingZhong(code);
+  if (fromHist) return fromHist;
   return mockFund(code);
 }
 

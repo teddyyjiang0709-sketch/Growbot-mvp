@@ -28,28 +28,53 @@ const HEADERS = {
 
 /**
  * 主入口：抓申万一级行业总览（含 PE-TTM / PB / 股息率 + 9-10 年分位）
+ *
+ * 稳定性策略（应对 legulegu 504 等服务端故障）：
+ *   1. 进程级 24h 缓存（数据本来就是日级更新，缓存命中既快又能扛短时故障）
+ *   2. 多 endpoint 顺序尝试：JSON API → HTML 内嵌 state
+ *   3. 单次失败时重试 1 次（300ms 后），仍失败才让上层走 EM ranking 兜底
+ *
  * 注意：该接口字段非官方稳定，下游必须做完整性校验。
  */
+const SW_CACHE: { ts: number; rows: SWIndustryRow[] } = { ts: 0, rows: [] };
+const SW_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+
 export async function fetchSWIndustryOverview(): Promise<SWIndustryRow[]> {
-  // 优先尝试：内部 JSON 接口（结构非公开但比页面 HTML 稳定）
+  // 缓存命中
+  if (SW_CACHE.rows.length > 0 && Date.now() - SW_CACHE.ts < SW_CACHE_TTL_MS) {
+    return SW_CACHE.rows;
+  }
+
   const tryUrls = [
     "https://legulegu.com/api/stock/sw-industry-overview/list",
     "https://legulegu.com/stockdata/sw-industry-overview/list.json",
   ];
+  // 每个 URL 最多重试 1 次
   for (const url of tryUrls) {
-    try {
-      const res = await fetch(url, { headers: HEADERS, signal: AbortSignal.timeout(8000), cache: "no-store" });
-      if (!res.ok) continue;
-      const ct = res.headers.get("content-type") || "";
-      if (!ct.includes("json")) continue;
-      const json = (await res.json()) as unknown;
-      const rows = normalize(json);
-      if (rows.length > 0) return rows;
-    } catch (e) {
-      console.warn(`[legulegu] try ${url}:`, (e as Error).message);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const res = await fetch(url, { headers: HEADERS, signal: AbortSignal.timeout(8000), cache: "no-store" });
+        if (!res.ok) {
+          if (res.status >= 500 && attempt === 0) { await sleep(300); continue; }
+          break;
+        }
+        const ct = res.headers.get("content-type") || "";
+        if (!ct.includes("json")) break;
+        const json = (await res.json()) as unknown;
+        const rows = normalize(json);
+        if (rows.length > 0) {
+          SW_CACHE.ts = Date.now();
+          SW_CACHE.rows = rows;
+          return rows;
+        }
+        break;
+      } catch (e) {
+        console.warn(`[legulegu] try ${url} attempt ${attempt}:`, (e as Error).message);
+        if (attempt === 0) await sleep(300);
+      }
     }
   }
-  // 再尝试：HTML 内嵌 JSON 提取
+  // HTML 内嵌 JSON 兜底
   try {
     const res = await fetch("https://legulegu.com/stockdata/sw-industry-overview", {
       headers: HEADERS, signal: AbortSignal.timeout(10000), cache: "no-store",
@@ -60,14 +85,25 @@ export async function fetchSWIndustryOverview(): Promise<SWIndustryRow[]> {
       if (match) {
         const state = JSON.parse(match[1]) as unknown;
         const rows = normalize(state);
-        if (rows.length > 0) return rows;
+        if (rows.length > 0) {
+          SW_CACHE.ts = Date.now();
+          SW_CACHE.rows = rows;
+          return rows;
+        }
       }
     }
   } catch (e) {
     console.warn("[legulegu] html fallback:", (e as Error).message);
   }
+  // 全失败：返回上一次缓存（哪怕过期）—— 总比让 UI 空白好
+  if (SW_CACHE.rows.length > 0) {
+    console.warn(`[legulegu] all sources failed, returning stale cache (age=${Math.round((Date.now() - SW_CACHE.ts)/3600000)}h)`);
+    return SW_CACHE.rows;
+  }
   return [];
 }
+
+function sleep(ms: number): Promise<void> { return new Promise((r) => setTimeout(r, ms)); }
 
 function num(x: unknown): number {
   if (typeof x === "number" && Number.isFinite(x)) return x;
