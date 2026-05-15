@@ -153,15 +153,20 @@ function BulletWithLabel({ text }: { text: string }) {
 /** 一段内容：emoji + 蓝色主题色加粗结论标题，下面是灰色分析段落（带小标题前缀的 bullet） */
 /**
  * 简报段落渲染（market / sector / portfolio 共用）。
- *
- * 右上角灰色小字（rightLabel）优先级：
- *   1. 显式传入的 rightLabel（如市场简评的"大盘指数 [东财实时]"，原本在横线下方）
- *   2. sec.asOf 的"📅 YYYY-MM-DD 收盘"日期 badge
- *
- * 这样横线下方就不再需要"大盘指数 + 数据源 badge"那一行 gray sub-header，整体更紧凑。
+ * 右上角 badge：rightLabel 优先；否则用 sec.asOf 渲染日期 badge；hideAsOf=true 则一律不显示。
  */
-export function HeadlineBlock({ emoji, sec, rightLabel }: { emoji: string; sec: BriefSection; rightLabel?: React.ReactNode }) {
-  const right = rightLabel ?? (sec.asOf ? (
+export function HeadlineBlock({
+  emoji,
+  sec,
+  rightLabel,
+  hideAsOf,
+}: {
+  emoji: string;
+  sec: BriefSection;
+  rightLabel?: React.ReactNode;
+  hideAsOf?: boolean;
+}) {
+  const right = rightLabel ?? (!hideAsOf && sec.asOf ? (
     <span className="text-[10.5px] text-slate-400 font-mono whitespace-nowrap" title={`该段数据截止 ${sec.asOf} 收盘`}>
       📅 {sec.asOf} 收盘
     </span>
@@ -1064,11 +1069,20 @@ export default function Dashboard() {
               </button>
             ))}
           </div>
-          <span className="text-[10px] text-slate-400 shrink-0 whitespace-nowrap">
-            {activeTab === "market"
-              ? `数据截至 ${formatAsOf(new Date().toISOString().slice(0, 10))} 实时`
-              : `数据截至 ${enriched?.swL1AsOf ? formatAsOf(enriched.swL1AsOf) : lastTradingDayLabel()} 收盘`}
-          </span>
+          {activeTab === "market" ? (
+            market ? (
+              <span className="flex items-center gap-1.5 shrink-0 whitespace-nowrap">
+                <span className="text-[11px] font-medium text-slate-500">大盘指数</span>
+                <span className={`source-badge ${market.source === "eastmoney" ? "source-real" : "source-mock"}`}>
+                  {market.source === "eastmoney" ? "东财实时" : "模拟数据"}
+                </span>
+              </span>
+            ) : null
+          ) : (
+            <span className="text-[10.5px] text-slate-400 font-mono shrink-0 whitespace-nowrap">
+              📅 {enriched?.swL1AsOf ? formatAsOf(enriched.swL1AsOf) : lastTradingDayLabel()} 收盘
+            </span>
+          )}
         </div>
         <div className="h-px bg-sky-100 mt-2 mb-4" aria-hidden />
 
@@ -1076,19 +1090,7 @@ export default function Dashboard() {
           <div className="space-y-4">
             {activeTab === "market" && (
               <>
-                {/* 大盘指数 + 东财实时 标签从横线下移到 HeadlineBlock 右上角（替代原 📅 日期 badge），整体更紧凑 */}
-                <HeadlineBlock
-                  emoji="🤔"
-                  sec={sections.market}
-                  rightLabel={market ? (
-                    <span className="flex items-center gap-1.5 whitespace-nowrap">
-                      <span className="text-[11px] font-medium text-slate-500">大盘指数</span>
-                      <span className={`source-badge ${market.source === "eastmoney" ? "source-real" : "source-mock"}`}>
-                        {market.source === "eastmoney" ? "东财实时" : "模拟数据"}
-                      </span>
-                    </span>
-                  ) : undefined}
-                />
+                <HeadlineBlock emoji="🤔" sec={sections.market} hideAsOf />
                 {market && (
                   <div className="pt-3 border-t border-dashed border-slate-200">
                     <GroupedIndices indices={market.indices} />
@@ -1099,9 +1101,9 @@ export default function Dashboard() {
 
             {activeTab === "sector" && (
               <>
-                <HeadlineBlock emoji="📈" sec={sections.sector} />
-                {sections.sectorWeekly && <HeadlineBlock emoji="📅" sec={sections.sectorWeekly} />}
-                {sections.sectorMonthly && <HeadlineBlock emoji="🗓️" sec={sections.sectorMonthly} />}
+                <HeadlineBlock emoji="📈" sec={sections.sector} hideAsOf />
+                {sections.sectorWeekly && <HeadlineBlock emoji="📅" sec={sections.sectorWeekly} hideAsOf />}
+                {sections.sectorMonthly && <HeadlineBlock emoji="🗓️" sec={sections.sectorMonthly} hideAsOf />}
 
                 {/* ===== 板块分析：三层行业池子 tab =====
                      与你相关 / 风险警惕 / 低估修复 / 全市场热门
