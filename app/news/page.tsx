@@ -1,6 +1,6 @@
 "use client";
 import { useEffect, useState, useCallback } from "react";
-import { Loader2, Sparkles, Download, ExternalLink, Newspaper, TrendingUp, TrendingDown } from "lucide-react";
+import { Loader2, Sparkles, RefreshCw, ExternalLink, Newspaper, TrendingUp, TrendingDown } from "lucide-react";
 import Nav, { SideNav } from "@/components/Nav";
 import type { HotNewsResponseItem, SectorMatch } from "@/app/api/news/hot/route";
 
@@ -171,11 +171,15 @@ export default function NewsPage() {
     setFetching(true);
     try {
       await fetch("/api/news/fetch", { method: "POST" });
-      await load(scope);
+      // 抓完新资讯后并行：重新加载列表 + 重跑 AI 摘要（带 refresh=1 绕过缓存）
+      await Promise.all([
+        load(scope),
+        loadSummary(true),
+      ]);
     } finally {
       setFetching(false);
     }
-  }, [load, scope]);
+  }, [load, scope, loadSummary]);
 
   useEffect(() => {
     (async () => {
@@ -226,15 +230,15 @@ export default function NewsPage() {
               <p className="text-xs text-slate-400 mt-0.5">捕捉与您有关的行业热点</p>
             </div>
             <button onClick={autoFetch} disabled={fetching} className="btn-secondary flex items-center gap-1 text-sm disabled:opacity-60">
-              {fetching ? <Loader2 size={14} className="animate-spin" /> : <Download size={14} />}
-              {fetching ? "抓取中" : "一键抓取"}
+              {fetching ? <Loader2 size={14} className="animate-spin" /> : <RefreshCw size={14} />}
+              {fetching ? "刷新中" : "刷新"}
             </button>
           </div>
 
           {fetching && items.length > 0 && (
             <div className="flex items-center gap-2 px-3 py-1.5 bg-sky-50 text-sky-700 rounded-lg text-[11px]">
               <Loader2 size={11} className="animate-spin" />
-              <span>正在抓取最新资讯并做 AI 影响分析，完成后会自动刷新…</span>
+              <span>正在抓取最新资讯并重新分析，完成后自动刷新…</span>
             </div>
           )}
 
