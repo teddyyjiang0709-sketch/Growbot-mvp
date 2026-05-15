@@ -3,15 +3,22 @@ import { store, type FundPosition } from "@/lib/store";
 import { getFundQuote, getFundNameByCode } from "@/lib/providers/fundProvider";
 import { nanoid } from "nanoid";
 
+// 必须强制动态：GET 内部读 store + 触发净值自愈刷新。
+// 不加这个，Vercel 会把 GET 响应进全路由缓存 → 持仓净值卡在某一天不再更新。
+export const dynamic = "force-dynamic";
+export const revalidate = 0;
+
 function isPlaceholderName(n: string | undefined): boolean {
   if (!n) return true;
   return n.length < 2 || n.startsWith("基金") || /^\d+$/.test(n);
 }
 
+const STALE_THRESHOLD_MS = 6 * 60 * 60 * 1000; // 6 小时：覆盖盘后净值披露窗口
+
 export async function GET() {
   const positions = await store.getPositions();
-  // 自愈：如果有任何持仓的名称还是 "基金xxxxxx" 这种降级名，后台异步解析并写回 store
-  // 不阻塞响应（首次返回旧名，下次刷新就是新名）
+
+  // 自愈 1：基金名是 "基金xxx" 降级名 → 后台异步重解析
   const broken = positions.filter((p) => isPlaceholderName(p.name));
   if (broken.length > 0) {
     void Promise.all(broken.map(async (p) => {
@@ -21,6 +28,44 @@ export async function GET() {
       } catch { /* ignore */ }
     }));
   }
+
+  /**
+   * 自愈 2：净值过期 / 仍是默认值时 → 后台异步刷新。
+   * 触发条件：
+   *   a) updatedAt 缺失或 > 6 小时前（盘后净值披露后用户首次进入会自动刷一遍）
+   *   b) currentNav 是 1.0（mockFund 默认值，说明上次获取失败了，比如 QDII 没兜底成功）
+   * 不阻塞 GET 响应（首次返回旧值，下次刷新看到新值）。
+   */
+  const now = Date.now();
+  const needRefresh = positions.some((p) => {
+    if (Math.abs(p.currentNav - 1.0) < 1e-6) return true;
+    if (!p.updatedAt) return true;
+    if (!p.navDate) return true; // 老持仓没存净值日 → 回刷一次补上（简报靠它定"数据截止日"）
+    return now - new Date(p.updatedAt).getTime() > STALE_THRESHOLD_MS;
+  });
+  if (needRefresh) {
+    void (async () => {
+      for (const p of positions) {
+        try {
+          const q = await getFundQuote(p.code);
+          if (!q || !q.nav || q.nav <= 0) continue;
+          let name = p.name;
+          if (isPlaceholderName(name)) {
+            name = (await getFundNameByCode(p.code).catch(() => name)) || name;
+          }
+          await store.addPosition({
+            ...p,
+            name,
+            currentNav: q.nav,
+            previousNav: q.previousNav,
+            navDate: q.date || p.navDate,
+            updatedAt: new Date().toISOString(),
+          });
+        } catch { /* per-fund failure shouldn't block others */ }
+      }
+    })();
+  }
+
   return NextResponse.json(positions);
 }
 
@@ -43,6 +88,7 @@ export async function POST(req: Request) {
     costPrice: Number(body.costPrice),
     currentNav: quote?.nav || Number(body.costPrice),
     previousNav: quote?.previousNav || Number(body.costPrice),
+    navDate: quote?.date,
     category: body.category || quote?.category || "混合型",
     sector: body.sector || "综合",
     updatedAt: new Date().toISOString(),
@@ -73,6 +119,7 @@ export async function PATCH() {
       name,
       currentNav: q?.nav ?? p.currentNav,
       previousNav: q?.previousNav ?? p.previousNav,
+      navDate: q?.date ?? p.navDate,
       updatedAt: new Date().toISOString(),
     };
     await store.addPosition(next);

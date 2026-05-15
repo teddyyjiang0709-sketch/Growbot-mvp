@@ -47,6 +47,13 @@ export interface FundPosition {
   category: string;
   sector: string;
   updatedAt: string;
+  /**
+   * 该 currentNav 对应的真实净值披露日 YYYY-MM-DD（来自基金接口 jzrq）。
+   * 与 updatedAt（抓取时间）不同：QDII 基金净值披露通常滞后 1-2 个交易日，
+   * 所以同一组合里不同基金的 navDate 可能不一致。简报用各基金 navDate 的最大值
+   * 作为"持仓数据截止日"，而不是靠 previousTradingDay 猜。
+   */
+  navDate?: string;
 }
 
 export interface BriefBullet {
@@ -58,10 +65,26 @@ export interface BriefSection {
   title: string;
   summary?: string;
   bullets: BriefBullet[];
+  /**
+   * 该段的数据基准日 YYYY-MM-DD。前端 HeadlineBlock 用作"📅 数据截止 X 收盘"灰色小字注释。
+   * 不同段可有不同时点：
+   *   - market：实时/盘中（最新），可不填
+   *   - sector：T 今日收盘（Tushare 申万一级最新 trade_date）
+   *   - portfolio：T-1（fundgz dwjz 对应的"上一交易日"，typically previousTradingDay(sectorAsOf)）
+   */
+  asOf?: string;
 }
 
 export interface DailyBrief {
+  /** 生成日期 YYYY-MM-DD（落库当天，北京时间） */
   date: string;
+  /**
+   * **数据截止日**：简报内描述的"今日 / 涨跌幅 / 净值"对应的真实交易日 YYYY-MM-DD
+   * - 例：今天是 2026-05-14 周四下午 14:00 看简报 → dataAsOf 仍是 2026-05-13（5/14 数据 23:59 cron 后才齐）
+   * - 前端 UI 必须以这个日期为准展示"📅 数据截止 YYYY-MM-DD 收盘"
+   * - LLM prompt 必须用这个日期，不允许出现"今日 / 当日 / today"措辞
+   */
+  dataAsOf?: string;
   marketSummary?: string;
   sectorAnalysis?: string;
   recommendation?: string;
@@ -69,6 +92,10 @@ export interface DailyBrief {
   sections?: {
     market: BriefSection;
     sector: BriefSection;
+    /** 周板块分析：仅在本周最后交易日生成 */
+    sectorWeekly?: BriefSection;
+    /** 月板块分析：仅在本月最后交易日生成 */
+    sectorMonthly?: BriefSection;
     portfolio: BriefSection;
   };
   kolOpinions: KolOpinion[];
@@ -94,15 +121,25 @@ export interface HotNewsRaw {
   url?: string;
 }
 
+/**
+ * 资讯类型，用于"持仓相关" / "宏观热点" tab 的精准筛选：
+ *   - macro:        宏观政策 / 国家大事 / 经济指标 → 宏观热点
+ *   - industry:     行业级利好/利空（影响板块）→ 持仓相关 / 宏观热点
+ *   - stock_event:  单家公司涨停 / 业绩 / 收购 → 一般不展示，除非涉及用户重仓股
+ *   - noise:        噪音 / 与投资无关 → 不展示
+ */
+export type NewsRelevance = "macro" | "industry" | "stock_event" | "noise";
+
 export interface HotNewsItem extends HotNewsRaw {
   aiImpact: string;
   bullishSectors: string[];
   bearishSectors: string[];
+  relevance?: NewsRelevance;
   analysis_provider?: string;
   analyzedAt?: string;
 }
 
-interface StoreData {
+export interface StoreData {
   userProfile: UserProfile | null;
   positions: FundPosition[];
   dailyBriefs: DailyBrief[];
@@ -296,6 +333,54 @@ export const store = {
       .sort((a, b) => (a.publishedAt < b.publishedAt ? 1 : -1))
       .slice(0, 80);
     data.hotNews = merged;
+    await writeForUser(uid, data);
+  },
+
+  // ---- Admin / Cron ----
+  /**
+   * 列出所有用户 uid，供 cron 遍历用。
+   * - KV 模式：扫描 `store:*` 前缀（限 1000）
+   * - 文件模式：扫描 `data/store_*.json`
+   *
+   * 返回的 uid 不带前缀，可直接给 readByUid / writeByUid 使用。
+   */
+  listAllUids: async (): Promise<string[]> => {
+    if (kv) {
+      try {
+        const keys: string[] = [];
+        // @vercel/kv 暴露 keys API（基于 Upstash SCAN，单次最多 1000）
+        const found = await kv.keys("store:*");
+        for (const k of found) {
+          const uid = k.startsWith("store:") ? k.slice(6) : k;
+          if (uid) keys.push(uid);
+        }
+        return keys;
+      } catch (e) {
+        console.error("[store/listAllUids kv]", (e as Error).message);
+        return [];
+      }
+    }
+    ensureFsDir();
+    try {
+      return fs
+        .readdirSync(FS_DIR)
+        .filter((f) => f.startsWith("store_") && f.endsWith(".json"))
+        .map((f) => f.slice("store_".length, -".json".length))
+        .filter((u) => u && u !== "anonymous");
+    } catch { return []; }
+  },
+
+  /** 给定 uid 直接读（不依赖 cookie），cron 上下文用 */
+  readByUid: async (uid: string): Promise<StoreData> => readForUser(uid),
+
+  /** 给定 uid 直接写（不依赖 cookie），cron 上下文用 */
+  writeByUid: async (uid: string, data: StoreData): Promise<void> => writeForUser(uid, data),
+
+  /** cron 专用：给指定 uid 追加 brief，自动裁剪到 30 条 */
+  addBriefForUid: async (uid: string, brief: DailyBrief): Promise<void> => {
+    const data = await readForUser(uid);
+    data.dailyBriefs.push(brief);
+    if (data.dailyBriefs.length > 30) data.dailyBriefs.shift();
     await writeForUser(uid, data);
   },
 };
