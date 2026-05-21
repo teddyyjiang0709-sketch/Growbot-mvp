@@ -52,7 +52,7 @@ type Insight = {
 };
 
 /** ===== 单基金诊断卡片：合并表现+板块（涨绿/跌绿底色），加仓/维持/减仓 verdict ===== */
-function FundCard({ p, onRemove }: { p: FundPosition; onRemove: (id: string) => void }) {
+function FundCard({ p, onRemove, active }: { p: FundPosition; onRemove: (id: string) => void; active: boolean }) {
   const value = p.shares * p.currentNav;
   const ret = ((p.currentNav - p.costPrice) / p.costPrice) * 100;
   const dayChg = ((p.currentNav - p.previousNav) / p.previousNav) * 100;
@@ -82,7 +82,15 @@ function FundCard({ p, onRemove }: { p: FundPosition; onRemove: (id: string) => 
     finally { setInsightLoading(false); }
   }, [p.code, range]);
 
-  useEffect(() => { loadHistory(); loadInsight(); }, [loadHistory, loadInsight]);
+  const [loadedRange, setLoadedRange] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!active) return;
+    if (loadedRange === range) return;
+    setLoadedRange(range);
+    loadHistory();
+    loadInsight();
+  }, [active, range, loadedRange, loadHistory, loadInsight]);
 
   // 表现块背景色：区间累计上涨 → 淡红；下跌 → 淡绿
   const rangeRet = history?.rangeReturnPct ?? ret;
@@ -693,61 +701,54 @@ export default function Portfolio() {
               </div>
 
               {/* ===== Tab 1: 资产组合（迁移自首页"持仓诊断"，T-1 收盘口径） ===== */}
-              {activeTab === "composition" && (
-                <div className="p-4 md:p-5 space-y-3 bg-sky-50/40">
-                  {brief?.sections?.portfolio && (
-                    // 老缓存里可能还有第三条「模拟备选」bullet —— prompt 已删除，这里前端再兜底过滤一次
-                    <HeadlineBlock emoji="🎯" sec={{
-                      ...brief.sections.portfolio,
-                      bullets: brief.sections.portfolio.bullets.filter((b) => !b.text.startsWith("模拟备选")),
-                    }} />
-                  )}
-                  {diagnosis ? (
-                    <>
-                      <AssetCompositionCard
-                        diagnosis={diagnosis}
-                        positions={positions}
-                        enriched={enriched?.sectors ?? []}
-                        perFund={lookthrough?.perFund ?? {}}
-                        perFundFine={lookthrough?.perFundFine ?? {}}
-                      />
-                      <IndustryDistributionCard
-                        data={lookthrough}
-                        loading={lookthroughLoading && !lookthrough}
-                        etfOverlapNote={diagnosis.sectorCoverage.etfOverlapNote}
-                      />
-                      <TopCompaniesCard
-                        data={lookthrough}
-                        loading={lookthroughLoading && !lookthrough}
-                      />
-                    </>
-                  ) : (
-                    <p className="text-xs text-slate-400 text-center py-6 flex items-center justify-center gap-1.5">
-                      <Loader2 size={12} className="animate-spin" /> 加载组合诊断中…
-                    </p>
-                  )}
-                </div>
-              )}
+              <div className="p-4 md:p-5 space-y-3 bg-sky-50/40" style={{ display: activeTab === "composition" ? undefined : "none" }}>
+                {brief?.sections?.portfolio && (
+                  <HeadlineBlock emoji="🎯" sec={{
+                    ...brief.sections.portfolio,
+                    bullets: brief.sections.portfolio.bullets.filter((b) => !b.text.startsWith("模拟备选")),
+                  }} />
+                )}
+                {diagnosis ? (
+                  <>
+                    <AssetCompositionCard
+                      diagnosis={diagnosis}
+                      positions={positions}
+                      enriched={enriched?.sectors ?? []}
+                      perFund={lookthrough?.perFund ?? {}}
+                      perFundFine={lookthrough?.perFundFine ?? {}}
+                    />
+                    <IndustryDistributionCard
+                      data={lookthrough}
+                      loading={lookthroughLoading && !lookthrough}
+                      etfOverlapNote={diagnosis.sectorCoverage.etfOverlapNote}
+                    />
+                    <TopCompaniesCard
+                      data={lookthrough}
+                      loading={lookthroughLoading && !lookthrough}
+                    />
+                  </>
+                ) : (
+                  <p className="text-xs text-slate-400 text-center py-6 flex items-center justify-center gap-1.5">
+                    <Loader2 size={12} className="animate-spin" /> 加载组合诊断中…
+                  </p>
+                )}
+              </div>
 
               {/* ===== Tab 2: AI 综合诊断（原"资产组合建议"，决策卡） ===== */}
-              {activeTab === "advice" && (
-                <div className="p-4 md:p-5 bg-sky-50/40">
-                  {diagnosis ? (
-                    <AdvicePanel diagnosis={diagnosis} positions={positions} />
-                  ) : (
-                    <p className="text-xs text-slate-400 text-center py-6 flex items-center justify-center gap-1.5">
-                      <Loader2 size={12} className="animate-spin" /> 加载 AI 综合诊断中…
-                    </p>
-                  )}
-                </div>
-              )}
+              <div className="p-4 md:p-5 bg-sky-50/40" style={{ display: activeTab === "advice" ? undefined : "none" }}>
+                {diagnosis ? (
+                  <AdvicePanel diagnosis={diagnosis} positions={positions} />
+                ) : (
+                  <p className="text-xs text-slate-400 text-center py-6 flex items-center justify-center gap-1.5">
+                    <Loader2 size={12} className="animate-spin" /> 加载 AI 综合诊断中…
+                  </p>
+                )}
+              </div>
 
               {/* ===== Tab 3: 个基诊断 ===== */}
-              {activeTab === "funds" && (
-                <div className="p-4 md:p-5 space-y-3 bg-sky-50/40">
-                  {positions.map((p) => <FundCard key={p.id} p={p} onRemove={removePosition} />)}
-                </div>
-              )}
+              <div className="p-4 md:p-5 space-y-3 bg-sky-50/40" style={{ display: activeTab === "funds" ? undefined : "none" }}>
+                {positions.map((p) => <FundCard key={p.id} p={p} onRemove={removePosition} active={activeTab === "funds"} />)}
+              </div>
             </div>
           )}
 
