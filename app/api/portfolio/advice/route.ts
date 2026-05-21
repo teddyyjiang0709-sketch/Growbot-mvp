@@ -11,14 +11,10 @@ import { diagnosePortfolio } from "@/lib/agent/diagnosis";
 import { lookthroughPortfolio } from "@/lib/agent/lookthrough";
 import { getMarketSnapshot } from "@/lib/providers/marketProvider";
 import { llmCall, parseJsonLoose } from "@/lib/llm/adapter";
+import { getOrCompute, hashStr } from "@/lib/apiCache";
 
 export const dynamic = "force-dynamic";
 export const revalidate = 0;
-
-// 简单的 in-memory 缓存：key = uid + 日期；同一天命中即直接返回，避免重复 80s 的 LLM 调用。
-// 客户端可通过 ?refresh=1 强制重新生成。
-const memoryCache = new Map<string, { card: DecisionCard; ts: number }>();
-const CACHE_TTL_MS = 6 * 3600 * 1000; // 6h
 
 const FREQ_MAP: Record<string, string> = {
   rarely: "长期持有", monthly: "每月调仓", weekly: "每周调仓", daily: "每天调仓",
@@ -105,18 +101,6 @@ export async function GET(req: Request) {
   const profile = await store.getProfile();
   const positions = await store.getPositions();
 
-  // 缓存命中：同一天 + 持仓数 + 持仓代码 hash 一致 → 直接返回
-  const uid = (await cookies()).get("uid")?.value ?? "anonymous";
-  const today = new Date().toISOString().slice(0, 10);
-  const posHash = positions.map((p) => `${p.code}:${p.shares}`).sort().join("|");
-  const cacheKey = `${uid}:${today}:${posHash}`;
-  if (!forceRefresh) {
-    const hit = memoryCache.get(cacheKey);
-    if (hit && Date.now() - hit.ts < CACHE_TTL_MS) {
-      return NextResponse.json(hit.card);
-    }
-  }
-
   if (!profile || positions.length === 0) {
     return NextResponse.json(ruleFallback({
       hasPositions: false,
@@ -131,6 +115,25 @@ export async function GET(req: Request) {
       maxDrawdown: 20,
     }));
   }
+
+  const uid = (await cookies()).get("uid")?.value ?? "anonymous";
+  const today = new Date().toISOString().slice(0, 10);
+  const posHash = hashStr(positions.map((p) => `${p.code}:${p.shares}`).sort().join("|"));
+  const cacheKey = `advice:${today}:${posHash}`;
+
+  const card = await getOrCompute<DecisionCard>(
+    cacheKey,
+    () => computeAdvice(profile, positions),
+    { scope: "user", uid, ttlMs: 21_600_000, forceRefresh },
+  );
+  return NextResponse.json(card);
+}
+
+async function computeAdvice(
+  profile: NonNullable<Awaited<ReturnType<typeof store.getProfile>>>,
+  positions: Awaited<ReturnType<typeof store.getPositions>>,
+): Promise<DecisionCard> {
+  const today = new Date().toISOString().slice(0, 10);
 
   // 收集上下文
   let hotSectors: { name: string; changePct: number; weekChangePct?: number }[] = [];
@@ -222,8 +225,7 @@ ${positionLine}
         llm_provider: llm.provider,
         date: today,
       };
-      memoryCache.set(cacheKey, { card, ts: Date.now() });
-      return NextResponse.json(card);
+      return card;
     }
   }
 
@@ -245,6 +247,5 @@ ${positionLine}
     llm_error: llm.error || (llm.text ? "返回内容无法解析为 JSON" : "返回为空"),
     date: today,
   };
-  memoryCache.set(cacheKey, { card, ts: Date.now() });
-  return NextResponse.json(card);
+  return card;
 }

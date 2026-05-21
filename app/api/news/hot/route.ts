@@ -5,9 +5,11 @@
 //   - matchedFunds: 命中持仓的基金（按 bullish/bearish 板块去匹配）
 //   - isPersonalized: 是否命中持仓或偏好板块
 import { NextResponse } from "next/server";
+import { cookies } from "next/headers";
 import { store, type HotNewsItem, type NewsRelevance } from "@/lib/store";
 import { buildFundIndustryMap, findFundsForSector } from "@/lib/agent/personalization";
 import { classifyHeuristic } from "@/lib/agent/newsRelevance";
+import { getOrCompute, hashStr } from "@/lib/apiCache";
 
 export const dynamic = "force-dynamic";
 export const revalidate = 0;
@@ -31,7 +33,21 @@ export async function GET(req: Request) {
   // 默认最多 5 条；前端可传 limit=N 覆盖
   const limit = Math.min(20, Math.max(1, parseInt(url.searchParams.get("limit") ?? "5", 10) || 5));
 
+  const uid = (await cookies()).get("uid")?.value ?? "anonymous";
   const allNews = await store.getHotNews();
+  const newsHash = hashStr(allNews.slice(0, 20).map((n) => n.id).join(",")).slice(0, 8);
+
+  const result = await getOrCompute(
+    `news-hot:${filter}:${newsHash}`,
+    async () => computeHotNews(filter, limit, allNews),
+    { scope: "user", uid, ttlMs: 600_000 },
+  );
+
+  // 重新 slice limit（缓存可能存了更大的结果集）
+  return NextResponse.json({ ...result, items: result.items.slice(0, limit) });
+}
+
+async function computeHotNews(filter: string, limit: number, allNews: HotNewsItem[]) {
   // 只保留"今天 + 昨天"的资讯（容忍跨日，但保持时效性）
   const cutoff = Date.now() - 36 * 3600 * 1000;
   const news = allNews.filter((n) => new Date(n.publishedAt).getTime() >= cutoff);
@@ -88,12 +104,12 @@ export async function GET(req: Request) {
 
   const filtered = filter === "personal" ? personalizedNews : macroNews;
 
-  return NextResponse.json({
+  return {
     items: filtered.slice(0, limit),
     counts: {
       total: enriched.length,
       personalized: personalizedNews.length,
       macro: macroNews.length,
     },
-  });
+  };
 }
