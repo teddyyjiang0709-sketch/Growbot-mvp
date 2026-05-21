@@ -7,6 +7,7 @@ import fs from "fs";
 import path from "path";
 import { cookies } from "next/headers";
 import { createClient } from "@vercel/kv";
+import { invalidateOnPositionChange, invalidateOnProfileChange, invalidateOnNewsUpdate } from "./cacheInvalidation";
 
 // ============================================================
 // 公共类型（与原版一致，不要破坏导出）
@@ -251,6 +252,7 @@ export const store = {
     const data = await readForUser(uid);
     data.userProfile = profile;
     await writeForUser(uid, data);
+    invalidateOnProfileChange(uid).catch(() => {});
   },
 
   // ---- Positions ----
@@ -262,6 +264,7 @@ export const store = {
     const data = await readForUser(uid);
     data.positions = positions;
     await writeForUser(uid, data);
+    invalidateOnPositionChange(uid).catch(() => {});
   },
   addPosition: async (position: FundPosition): Promise<void> => {
     const uid = await getUid();
@@ -334,6 +337,7 @@ export const store = {
       .slice(0, 80);
     data.hotNews = merged;
     await writeForUser(uid, data);
+    invalidateOnNewsUpdate(uid).catch(() => {});
   },
 
   // ---- Admin / Cron ----

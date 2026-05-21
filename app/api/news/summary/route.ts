@@ -7,14 +7,10 @@ import { store } from "@/lib/store";
 import { llmCall, parseJsonLoose } from "@/lib/llm/adapter";
 import { buildFundIndustryMap } from "@/lib/agent/personalization";
 import { classifyHeuristic } from "@/lib/agent/newsRelevance";
+import { getOrCompute, hashStr } from "@/lib/apiCache";
 
 export const dynamic = "force-dynamic";
 export const revalidate = 0;
-
-// in-memory 缓存，key = uid + 日期 + 持仓 hash + 资讯 id 集合 hash
-// 同一天同样的持仓 + 同样的资讯集 → 直接返回（毫秒级），避免重复 30s+ 的 LLM 调用。
-const summaryCache = new Map<string, { result: SummaryResult; ts: number }>();
-const CACHE_TTL_MS = 4 * 3600 * 1000; // 4h
 
 export type SummaryBulletKind = "bullish" | "bearish" | "neutral";
 export interface SummaryBullet {
@@ -105,17 +101,23 @@ export async function GET(req: Request) {
     return NextResponse.json(fallbackEmpty());
   }
 
-  // 缓存命中
   const today = new Date().toISOString().slice(0, 10);
-  const posHash = positions.map((p) => `${p.code}:${p.shares}`).sort().join("|");
-  const newsHash = recentNews.map((n) => n.id).sort().join("|").slice(0, 100);
-  const cacheKey = `${uid}:${today}:${posHash}:${newsHash}`;
-  if (!forceRefresh) {
-    const hit = summaryCache.get(cacheKey);
-    if (hit && Date.now() - hit.ts < CACHE_TTL_MS) {
-      return NextResponse.json(hit.result);
-    }
-  }
+  const posHash = hashStr(positions.map((p) => `${p.code}:${p.shares}`).sort().join("|"));
+  const newsHash = hashStr(recentNews.map((n) => n.id).sort().join("|")).slice(0, 8);
+  const cacheKey = `news-summary:${today}:${posHash}:${newsHash}`;
+
+  const result = await getOrCompute<SummaryResult>(
+    cacheKey,
+    () => computeSummary(positions, recentNews),
+    { scope: "user", uid, ttlMs: 14_400_000, forceRefresh },
+  );
+  return NextResponse.json(result);
+}
+
+async function computeSummary(
+  positions: Awaited<ReturnType<typeof store.getPositions>>,
+  recentNews: Awaited<ReturnType<typeof store.getHotNews>>,
+): Promise<SummaryResult> {
 
   // 构建持仓的板块覆盖
   const fundIndustryMap = await buildFundIndustryMap(positions);
@@ -143,7 +145,7 @@ export async function GET(req: Request) {
     [...(n.bullishSectors ?? []), ...(n.bearishSectors ?? [])].some((s) => myIndustries.has(s)),
   );
   if (personalizedNews.length === 0) {
-    return NextResponse.json(fallbackEmpty());
+    return fallbackEmpty();
   }
   const sample = personalizedNews.slice(0, 15);
 
@@ -206,26 +208,21 @@ ${newsStr}
         return { text, kind };
       }).filter((b) => b.text.length > 0);
 
-      const result: SummaryResult = {
+      return {
         generatedAt: new Date().toISOString(),
         level: lvl,
         bullets: structured,
-        // 旧字段兼容
         fundRisk: { level: lvl, bullets: structured.map((b) => b.text) },
         stockRisk: { level: "low", bullets: [] },
         source: "llm",
         llm_provider: llm.provider,
-      };
-      summaryCache.set(cacheKey, { result, ts: Date.now() });
-      return NextResponse.json(result);
+      } as SummaryResult;
     }
   }
   console.warn("[news-summary] LLM unavailable, rule fallback:", llm.provider, llm.error || "invalid JSON");
-  const result: SummaryResult = {
+  return {
     ...ruleFallback(personalizedNews.length, recentNews.length),
     llm_provider: llm.provider,
     llm_error: llm.error || (llm.text ? "返回内容无法解析为 JSON" : "返回为空"),
-  };
-  summaryCache.set(cacheKey, { result, ts: Date.now() });
-  return NextResponse.json(result);
+  } as SummaryResult;
 }

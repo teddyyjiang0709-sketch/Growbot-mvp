@@ -1,11 +1,13 @@
 // 单基金深度分析：近1月 / 近1年 固定格式
 // 路由：Claude Opus 4.6（主） → GPT-4o → DeepSeek，任一可用即返回
 import { NextResponse } from "next/server";
+import { cookies } from "next/headers";
 import { store } from "@/lib/store";
 import { getFundQuote, getFundHistory } from "@/lib/providers/fundProvider";
 import { getMarketSnapshot, fetchIndexKlineByCode, type IndexPoint } from "@/lib/providers/marketProvider";
 import { getIndustryHeatMap } from "@/lib/providers/industryProvider";
 import { llmCall, parseJsonLoose } from "@/lib/llm/adapter";
+import { getOrCompute } from "@/lib/apiCache";
 
 export const dynamic = "force-dynamic";
 export const revalidate = 0;
@@ -49,7 +51,22 @@ export async function GET(req: Request) {
   const url = new URL(req.url);
   const code = url.searchParams.get("code");
   const range = (url.searchParams.get("range") as "1m" | "1y") || "1m";
+  const forceRefresh = url.searchParams.get("refresh") === "1";
   if (!code) return NextResponse.json({ error: "missing code" }, { status: 400 });
+
+  const uid = (await cookies()).get("uid")?.value ?? "anonymous";
+  const date = new Date().toISOString().slice(0, 10);
+  const cacheKey = `funds-insight:${code}:${range}:${date}`;
+
+  const result = await getOrCompute<InsightResult>(
+    cacheKey,
+    () => computeInsight(code, range),
+    { scope: "user", uid, ttlMs: 86_400_000, forceRefresh },
+  );
+  return NextResponse.json(result);
+}
+
+async function computeInsight(code: string, range: "1m" | "1y"): Promise<InsightResult> {
 
   const profile = await store.getProfile();
   const positions = await store.getPositions();
@@ -196,7 +213,7 @@ ${dataBlock}
       const v = (["加仓", "维持", "减仓", "观察"] as const).includes(parsed.verdict as never)
         ? (parsed.verdict as FundVerdict)
         : "观察";
-      return NextResponse.json({
+      return {
         fund_code: code,
         fund_name: fundName,
         range,
@@ -206,16 +223,16 @@ ${dataBlock}
         advice: parsed.advice,
         source: "llm",
         llm_provider: llm.provider,
-      } as InsightResult);
+      } as InsightResult;
     }
   }
 
   console.warn("[insight] LLM unavailable, falling back to rule:", llm.provider, llm.error || "empty/invalid JSON");
-  return NextResponse.json({
+  return {
     ...ruleFallback(code, fundName, range, stats, bench, sectorValuationLine, annualTarget, isAtPeak, distFromPeakPct, peakDate),
     llm_provider: llm.provider,
     llm_error: llm.error || (llm.text ? "返回内容无法解析为 JSON" : "返回为空"),
-  });
+  };
 }
 
 function ruleFallback(
